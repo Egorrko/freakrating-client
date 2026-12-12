@@ -40,6 +40,7 @@ import { EscapeGesture } from "./escape"
 import { screenAudioKind, setupScreenShare } from "./screenShare"
 import { ScreenAudio } from "./screenAudio"
 import { clampVolume, isGameOrigin } from "./gameVolume"
+import { GameSaveHost } from "./gameSaveHost"
 
 // ---------- до app.ready ----------
 
@@ -82,6 +83,7 @@ let pendingRecovery: (CrashEvent & { streak: number }) | null = null
 let suggestedBackendThisSession = false
 let unresponsiveTimer: NodeJS.Timeout | null = null
 const visibility = new WindowVisibility()
+const gameSaves = new GameSaveHost({ window: () => win, dir: join(app.getPath("userData"), "game-saves") })
 
 // ---------- окно мира ----------
 
@@ -115,6 +117,10 @@ function createWindow(): BrowserWindow {
   w.once("ready-to-show", () => w.show())
 
   guardContents(w.webContents)
+  // Верхний фрейм игры клуба узнаём по адресу из prepareGameSave, как только он начал грузиться.
+  w.webContents.on("did-start-navigation", (details) => {
+    gameSaves.onNavigation(details.url, details.frame, details.isMainFrame)
+  })
   watchCrashes(w)
   watchVisibility(w)
 
@@ -132,6 +138,18 @@ function createWindow(): BrowserWindow {
     })
     if (answer !== 0) e.preventDefault()
     else quitting = true
+  })
+  // Закрытие окна выгружает фреймы игр без pagehide-сообщений: перед ним — последний
+  // сбор (до 1,5 с), снимок — в журнал (и сайту, если успеет).
+  let savesCollected = false
+  w.on("close", (e) => {
+    if (e.defaultPrevented || savesCollected || !gameSaves.hasLiveFrames()) return
+    e.preventDefault()
+    savesCollected = true
+    void gameSaves.collectAll(1500).finally(() => {
+      if (quitting) app.quit()
+      else w.close()
+    })
   })
   w.on("closed", () => {
     win = null
@@ -391,6 +409,10 @@ function openSettingsWindow(): void {
 function fromWorld(e: IpcMainEvent | IpcMainInvokeEvent): boolean {
   return !!win && e.sender === win.webContents && !!e.senderFrame && policy.isAppUrl(e.senderFrame.url)
 }
+/** Любой фрейм окна мира. */
+function fromWin(e: IpcMainEvent | IpcMainInvokeEvent): boolean {
+  return !!win && e.sender === win.webContents && !!e.senderFrame
+}
 /** Фрейм игры клуба внутри окна мира (на любой глубине). */
 function fromGameFrame(e: IpcMainEvent | IpcMainInvokeEvent): boolean {
   const frame = e.senderFrame
@@ -450,6 +472,17 @@ function setupIpc(): void {
   // Фрейм игры клуба спрашивает громкость до кода игры; не игра — null.
   ipcMain.on("fc:gameFrame", (e) => {
     e.returnValue = fromGameFrame(e) ? gameVolume : null
+  })
+  // Сохранения игр клуба: сайт готовит игру, фрейм игры забирает своё и отдаёт снимки.
+  ipcMain.handle("fc:prepareGameSave", (e, game, url, data, opts) => {
+    if (!fromWorld(e)) return
+    gameSaves.prepare(game, url, data, (opts as { wipe?: unknown } | null)?.wipe === true)
+  })
+  ipcMain.on("fc:save:attach", (e) => {
+    e.returnValue = fromWin(e) ? gameSaves.attach(e) : null
+  })
+  ipcMain.on("fc:save:part", (e, msg) => {
+    if (fromWin(e)) gameSaves.part(e, msg)
   })
   ipcMain.handle("fc:setGameVolume", (e, volume) => {
     const next = clampVolume(volume)
@@ -544,6 +577,8 @@ app.on("window-all-closed", () => {
 
 app.on("will-quit", () => {
   flushGameVolume()
+  gameSaves.stop()
+  gameSaves.flushAll()
   ptt.stop()
   discord.stop()
   screenAudio.stop()
@@ -556,6 +591,7 @@ void app.whenReady().then(() => {
   setupPermissions()
   setupScreenShare({ isAppOrigin: (origin) => policy.isAppUrl(origin), parent: () => win })
   setupIpc()
+  gameSaves.start()
   if (settings.preferDiscreteGpu) preferDiscreteGpuOnWindows(true)
 
   ptt.start(settings.ptt)
