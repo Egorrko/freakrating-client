@@ -71,6 +71,11 @@ npm run dev                    # против http://localhost:4000/world
 
 Юнит-тесты чистой логики: `npm test`.
 
+Громкость игр клуба без сайта и сети: `npm run build && node scripts/game-volume-check.mjs` —
+локальная страница с вложенными фреймами «Playgama» (хосты подменены на
+127.0.0.1), звук `<audio>` и Web Audio, вызов `setGameVolume(0.2)`; печатает
+`ok`/`FAIL` по пунктам.
+
 ## Настройки клиента
 
 Ctrl+, в окне мира или значок в трее → «Настройки клиента». Там графический
@@ -138,11 +143,14 @@ Workflow создаёт **черновик** релиза с `.exe`, `.AppImage`
 | `src/main/discord.ts` | Rich Presence |
 | `src/main/diagnostics.ts` | метрики, GPU-info, дампы |
 | `src/main/visibility.ts` | свёрнуто ли окно (`onWindowVisibility`) |
-| `src/preload/preload.ts` | `window.freakClient` |
+| `src/preload/preload.ts` | `window.freakClient`; во фреймах игр клуба — регулятор громкости |
+| `src/main/gameVolume.ts` | хосты игр клуба, проверка громкости |
 | `src/settings/` | окно настроек клиента |
 
 Безопасность: `contextIsolation`, `sandbox`, `nodeIntegration: false`, без
-`<webview>`; главный фрейм ходит только по `freakrating.lol` (и поддоменам),
+`<webview>`; preload исполняется и в подфреймах (`nodeIntegrationInSubFrames`,
+Node там нет), но `freakClient` отдаёт только главному фрейму, а во фреймах
+игр клуба лишь ставит регулятор громкости; главный фрейм ходит только по `freakrating.lol` (и поддоменам),
 `freakland.egorrko.ru` и адресу из `--url`; Twitch — только внутри входа через
 `id.twitch.tv`; всё прочее открывается в системном браузере. IPC принимает
 вызовы только от окна мира на своём адресе и от окна настроек.

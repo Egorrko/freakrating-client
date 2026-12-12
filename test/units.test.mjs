@@ -10,6 +10,11 @@ const { sanitizePresence } = require("../dist/main/discord.js")
 const { parseCli } = require("../dist/main/config.js")
 const { WindowVisibility } = require("../dist/main/visibility.js")
 const { EscapeGesture } = require("../dist/main/escape.js")
+const { isGameHost, isGameOrigin, clampVolume } = require("../dist/main/gameVolume.js")
+
+// preload в node: вместо electron — пустышка; без window он ничего не ставит сам.
+require.cache[require.resolve("electron")] = { exports: {} }
+const { installGameVolume } = require("../dist/preload/preload.js")
 
 test("свои адреса — в окне, чужие — в системный браузер", () => {
   const p = new NavigationPolicy("https://freakrating.lol/world")
@@ -166,4 +171,229 @@ test("typeperf: движки 3D по процессам складываются
     { counter: "Thermal Zone Information(\\_TZ.TZ00)\\Temperature", values: [3332, null] },
   ])
   assert.deepEqual(parseTypeperf(""), [])
+})
+
+test("игры клуба: только хосты каталогов, на любой глубине поддоменов", () => {
+  for (const host of [
+    "playgama.com",
+    "www.playgama.com",
+    "demo.games.playgama.net",
+    "html5.gamepix.com",
+    "playkovo.com",
+    "playkovo-cdn.com",
+    "itch.io",
+    "html-classic.itch.zone",
+    "v6p9d9t4.ssl.hwcdn.net",
+  ]) {
+    assert.ok(isGameHost(host), host)
+  }
+  for (const host of ["freakrating.lol", "playgama.com.evil.com", "notplaygama.com", "itch.io.example.org", "youtube.com"]) {
+    assert.ok(!isGameHost(host), host)
+  }
+  assert.ok(isGameOrigin("https://demo.games.playgama.net"))
+  assert.ok(!isGameOrigin("null"))
+  assert.ok(!isGameOrigin("file:///itch.io"))
+  assert.ok(!isGameOrigin(undefined))
+})
+
+test("громкость игр: 0..1, не число — null; в настройках по умолчанию 1", () => {
+  assert.equal(clampVolume(0.3), 0.3)
+  assert.equal(clampVolume(-1), 0)
+  assert.equal(clampVolume(5), 1)
+  assert.equal(clampVolume(NaN), null)
+  assert.equal(clampVolume("0.5"), null)
+  assert.equal(sanitize({}).gameVolume, 1)
+  assert.equal(sanitize({ gameVolume: 0.4 }).gameVolume, 0.4)
+  assert.equal(sanitize({ gameVolume: 7 }).gameVolume, 1)
+})
+
+/** Web Audio и <audio> из пустышек: связи узлов — в outs, настоящая громкость — в _v. */
+function fakeWindow() {
+  class AudioParam {
+    _v = 1
+    get value() {
+      return this._v
+    }
+    set value(v) {
+      this._v = v
+    }
+    cancelScheduledValues() {}
+    setTargetAtTime(v) {
+      this._v = v
+    }
+  }
+  class AudioNode {
+    constructor(ctx) {
+      this._ctx = ctx
+      this.outs = new Set()
+    }
+    get context() {
+      return this._ctx
+    }
+    connect(target) {
+      this.outs.add(target)
+      return target
+    }
+    disconnect(target) {
+      if (target === undefined) this.outs.clear()
+      else if (!this.outs.delete(target)) throw new Error("InvalidAccessError")
+    }
+  }
+  class AudioDestinationNode extends AudioNode {}
+  class GainNode extends AudioNode {
+    _gain = new AudioParam()
+    get gain() {
+      return this._gain
+    }
+  }
+  class BaseAudioContext {
+    constructor() {
+      this.destination = new AudioDestinationNode(this)
+    }
+    get currentTime() {
+      return 0
+    }
+    createGain() {
+      return new GainNode(this)
+    }
+  }
+  class AudioContext extends BaseAudioContext {
+    createMediaElementSource() {
+      return new AudioNode(this)
+    }
+  }
+  class OfflineAudioContext extends BaseAudioContext {}
+  class HTMLMediaElement {
+    _v = 1
+    get volume() {
+      return this._v
+    }
+    set volume(v) {
+      if (!(v >= 0 && v <= 1)) throw new RangeError("IndexSizeError")
+      this._v = v
+    }
+    play() {
+      return Promise.resolve()
+    }
+  }
+  const listeners = {}
+  return {
+    AudioParam,
+    AudioNode,
+    AudioDestinationNode,
+    GainNode,
+    BaseAudioContext,
+    AudioContext,
+    OfflineAudioContext,
+    HTMLMediaElement,
+    listeners,
+    Object: { prototype: {} }, // у каждого окна свой: по нему регулятор узнаёт окно
+    addEventListener: (type, fn) => (listeners[type] = fn),
+  }
+}
+
+test("регулятор: Web Audio идёт в destination через общий GainNode контекста", () => {
+  const g = fakeWindow()
+  const setVolume = installGameVolume(0.5, g)
+  const ctx = new g.AudioContext()
+  const a = new g.AudioNode(ctx)
+  const b = new g.AudioNode(ctx)
+  assert.equal(a.connect(ctx.destination), ctx.destination)
+  b.connect(ctx.destination)
+  const [gain] = a.outs
+  assert.ok(gain instanceof g.GainNode)
+  assert.deepEqual([...b.outs], [gain])
+  assert.deepEqual([...gain.outs], [ctx.destination])
+  assert.equal(gain.gain.value, 0.5)
+
+  setVolume(0.2)
+  assert.equal(gain.gain.value, 0.2)
+  setVolume("громко")
+  assert.equal(gain.gain.value, 0.2)
+
+  // Новый контекст — свой GainNode уже на текущей громкости.
+  const ctx2 = new g.AudioContext()
+  const c = new g.AudioNode(ctx2)
+  c.connect(ctx2.destination)
+  assert.equal([...c.outs][0].gain.value, 0.2)
+
+  // disconnect(destination) рвёт связь с GainNode.
+  a.disconnect(ctx.destination)
+  assert.equal(a.outs.size, 0)
+  // Прочие связи — как были.
+  const d = new g.AudioNode(ctx)
+  assert.equal(a.connect(d), d)
+  assert.deepEqual([...a.outs], [d])
+})
+
+test("регулятор: OfflineAudioContext не трогаем — он не играет вслух", () => {
+  const g = fakeWindow()
+  installGameVolume(0.5, g)
+  const off = new g.OfflineAudioContext()
+  const a = new g.AudioNode(off)
+  a.connect(off.destination)
+  assert.deepEqual([...a.outs], [off.destination])
+})
+
+test("регулятор: <audio> играет громкость игры × общую, игра видит свою", () => {
+  const g = fakeWindow()
+  const setVolume = installGameVolume(0.5, g)
+  const el = new g.HTMLMediaElement()
+  el.volume = 0.8
+  assert.equal(el.volume, 0.8)
+  assert.equal(el._v, 0.4)
+  setVolume(0.25)
+  assert.equal(el._v, 0.2)
+  assert.equal(el.volume, 0.8)
+  assert.throws(() => (el.volume = 2), RangeError)
+  assert.equal(el._v, 0.2)
+
+  // Громкость не задавали: приглушаем на play() или по событию play.
+  const plain = new g.HTMLMediaElement()
+  void plain.play()
+  assert.equal(plain._v, 0.25)
+  assert.equal(plain.volume, 1)
+  const autoplay = new g.HTMLMediaElement()
+  g.listeners.play({ target: autoplay })
+  assert.equal(autoplay._v, 0.25)
+
+  // Пущен в Web Audio — его приглушит GainNode, элемент не умножаем.
+  const routed = new g.HTMLMediaElement()
+  routed.volume = 0.6
+  new g.AudioContext().createMediaElementSource(routed)
+  assert.equal(routed._v, 0.6)
+  setVolume(1)
+  assert.equal(routed._v, 0.6)
+  assert.equal(el._v, 0.8)
+})
+
+test("регулятор: same-origin about:blank внутри игры — тоже через регулятор", () => {
+  const g = fakeWindow()
+  const child = fakeWindow()
+  class HTMLIFrameElement {
+    get contentWindow() {
+      return child
+    }
+    get contentDocument() {
+      return {}
+    }
+  }
+  g.HTMLIFrameElement = HTMLIFrameElement
+  const setVolume = installGameVolume(0.5, g)
+  const frame = new HTMLIFrameElement()
+  assert.equal(frame.contentWindow, child)
+  const ctx = new child.AudioContext()
+  const a = new child.AudioNode(ctx)
+  a.connect(ctx.destination)
+  const [gain] = a.outs
+  assert.ok(gain instanceof child.GainNode)
+  setVolume(0.1)
+  assert.equal(gain.gain.value, 0.1)
+  const el = new child.HTMLMediaElement()
+  el.volume = 0.5
+  assert.equal(el._v, 0.05)
+  // Повторное обращение не ставит регулятор второй раз.
+  void frame.contentDocument
+  a.connect(ctx.destination)
+  assert.deepEqual([...a.outs], [gain])
 })
