@@ -39,6 +39,7 @@ import { WindowVisibility } from "./visibility"
 import { EscapeGesture } from "./escape"
 import { screenAudioKind, setupScreenShare } from "./screenShare"
 import { ScreenAudio } from "./screenAudio"
+import { clampVolume, isGameOrigin } from "./gameVolume"
 
 // ---------- до app.ready ----------
 
@@ -102,7 +103,8 @@ function createWindow(): BrowserWindow {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
-      nodeIntegrationInSubFrames: false,
+      // Preload и в подфреймах (Node там нет: sandbox) — регулятор громкости игр клуба.
+      nodeIntegrationInSubFrames: true,
       webviewTag: false,
       spellcheck: false,
       backgroundThrottling: false,
@@ -389,6 +391,37 @@ function openSettingsWindow(): void {
 function fromWorld(e: IpcMainEvent | IpcMainInvokeEvent): boolean {
   return !!win && e.sender === win.webContents && !!e.senderFrame && policy.isAppUrl(e.senderFrame.url)
 }
+/** Фрейм игры клуба внутри окна мира (на любой глубине). */
+function fromGameFrame(e: IpcMainEvent | IpcMainInvokeEvent): boolean {
+  const frame = e.senderFrame
+  return !!win && e.sender === win.webContents && !!frame && frame.parent !== null && isGameOrigin(frame.origin)
+}
+
+/** Громкость — во все фреймы игр мира: и в уже запущенные игры. */
+function broadcastGameVolume(volume: number): void {
+  if (!win || win.isDestroyed()) return
+  for (const frame of win.webContents.mainFrame.framesInSubtree) {
+    if (frame.parent && isGameOrigin(frame.origin)) frame.send("fc:gameVolume", volume)
+  }
+}
+
+let gameVolume = settings.gameVolume
+let saveGameVolumeTimer: NodeJS.Timeout | null = null
+/** Ползунок шлёт значения десятками в секунду — на диск пишем последнее. */
+function saveGameVolume(): void {
+  if (saveGameVolumeTimer) clearTimeout(saveGameVolumeTimer)
+  saveGameVolumeTimer = setTimeout(() => {
+    saveGameVolumeTimer = null
+    updateSettings({ gameVolume })
+  }, 500)
+}
+function flushGameVolume(): void {
+  if (!saveGameVolumeTimer) return
+  clearTimeout(saveGameVolumeTimer)
+  saveGameVolumeTimer = null
+  updateSettings({ gameVolume })
+}
+
 function fromSettings(e: IpcMainEvent | IpcMainInvokeEvent): boolean {
   return !!settingsWin && e.sender === settingsWin.webContents
 }
@@ -407,7 +440,24 @@ async function diagnostics() {
 
 function setupIpc(): void {
   ipcMain.on("fc:info", (e) => {
-    e.returnValue = { clientVersion: app.getVersion(), platform: process.platform, screenAudio: screenAudioKind(process.platform) }
+    e.returnValue = {
+      clientVersion: app.getVersion(),
+      platform: process.platform,
+      screenAudio: screenAudioKind(process.platform),
+      gameVolume,
+    }
+  })
+  // Фрейм игры клуба спрашивает громкость до кода игры; не игра — null.
+  ipcMain.on("fc:gameFrame", (e) => {
+    e.returnValue = fromGameFrame(e) ? gameVolume : null
+  })
+  ipcMain.handle("fc:setGameVolume", (e, volume) => {
+    const next = clampVolume(volume)
+    if (!fromWorld(e) || next === null) return null
+    gameVolume = next
+    broadcastGameVolume(next)
+    saveGameVolume()
+    return next
   })
   ipcMain.on("fc:setPresence", (e, presence) => {
     if (fromWorld(e)) discord.set(presence)
@@ -493,6 +543,7 @@ app.on("window-all-closed", () => {
 })
 
 app.on("will-quit", () => {
+  flushGameVolume()
   ptt.stop()
   discord.stop()
   screenAudio.stop()

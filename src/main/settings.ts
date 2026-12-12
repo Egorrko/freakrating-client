@@ -13,6 +13,8 @@ export interface Settings {
   graphicsBackend: GraphicsBackend
   preferDiscreteGpu: boolean
   ptt: PttBinding | null
+  /** Громкость игр компьютерного клуба, 0..1 (`freakClient.setGameVolume`). */
+  gameVolume: number
   window?: { x?: number; y?: number; width: number; height: number; maximized: boolean }
 }
 
@@ -56,6 +58,7 @@ const DEFAULTS: Settings = {
   graphicsBackend: "auto",
   preferDiscreteGpu: true,
   ptt: DEFAULT_PTT,
+  gameVolume: 1,
 }
 
 function file(): string {
@@ -70,6 +73,7 @@ export function sanitize(raw: unknown): Settings {
   if (typeof r.preferDiscreteGpu === "boolean") s.preferDiscreteGpu = r.preferDiscreteGpu
   if (r.ptt === null) s.ptt = null
   else if (isBinding(r.ptt)) s.ptt = r.ptt
+  if (typeof r.gameVolume === "number" && r.gameVolume >= 0 && r.gameVolume <= 1) s.gameVolume = r.gameVolume
   if (r.window && typeof r.window === "object") s.window = r.window as Settings["window"]
   return s
 }
