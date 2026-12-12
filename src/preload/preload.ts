@@ -1,7 +1,8 @@
 // window.freakClient — узкое API клиента для страницы мира. Контракт: docs/API.md.
 // Preload работает в sandbox: только `electron`, никаких своих модулей.
 // Он же исполняется во всех подфреймах (nodeIntegrationInSubFrames, без Node):
-// во фреймах игр клуба ставит регулятор громкости, в прочих ничего не делает.
+// во фреймах игр клуба ставит регулятор громкости и подкладывает и снимает
+// сохранения, в прочих ничего не делает.
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron"
 
 const API_VERSION = 1
@@ -118,6 +119,17 @@ function exposeClient(): void {
 
     /** Громкость всех игр клуба во фреймах мира, 0..1. Помнится в настройках клиента. */
     setGameVolume: (volume: number): Promise<number | null> => ipcRenderer.invoke("fc:setGameVolume", volume),
+
+    /**
+     * Сохранение игры клуба — до `iframe.src = url`: фреймы игры (верхний с адресом
+     * url и всё внутри) при загрузке получат data до кода игры. wipe — очистить.
+     */
+    prepareGameSave: (game: string, url: string, data: string | null, opts?: { wipe?: boolean }): Promise<void> =>
+      ipcRenderer.invoke("fc:prepareGameSave", game, url, data ?? null, { wipe: opts?.wipe === true }),
+
+    /** Снимок хранилища игры: при выходе из неё и раз в 60 с, если изменился. */
+    onGameSave: (cb: (game: string, data: string) => void): Unsubscribe =>
+      subscribe<{ game: string; data: string }>("fc:gameSave", (p) => cb(p.game, p.data)),
   }
 
   contextBridge.exposeInMainWorld("freakClient", Object.freeze(api))
@@ -343,7 +355,459 @@ export function installGameVolume(initial: number, g: any = globalThis): (volume
   }
 }
 
+// ---------- сохранения игр клуба ----------
+// Main решает, чей это фрейм и что подложить (src/main/gameSaveHost.ts); здесь —
+// только хранилище своего origin'а. Всё в изолированном мире preload: игра не видит
+// ни кода, ни данных; localStorage и IndexedDB у миров одни.
+
+/** Как в src/main/gameSaves.ts (preload в sandbox не импортирует свои модули). */
+const MAX_SAVE_BYTES = 5 * 1024 * 1024
+/**
+ * После записи в IndexedDB перечитать её не раньше чем через столько: игры пишут
+ * пачками, а при выходе прочесть уже нельзя — уходит последнее прочитанное.
+ */
+const IDB_REREAD_MS = 500
+
+interface IdbDb {
+  name: string
+  version: number
+  stores: Array<{
+    name: string
+    keyPath: string | string[] | null
+    autoIncrement: boolean
+    indexes: Array<{ name: string; keyPath: string | string[]; unique: boolean; multiEntry: boolean }>
+    records: Array<[unknown, unknown]>
+  }>
+}
+interface SaveJob {
+  wipe: boolean
+  part: { origin: string; ls: Record<string, string>; idb?: IdbDb[] } | null
+}
+
+function setupGameSaveFrame(): void {
+  let job: SaveJob | null
+  try {
+    job = ipcRenderer.sendSync("fc:save:attach") as SaveJob | null
+  } catch {
+    return
+  }
+  if (!job) return
+  const g = globalThis as any
+  if (job.wipe) {
+    // IndexedDB чистится только асинхронно, а игра откроет базы сразу. Останавливаем
+    // загрузку документа (код игры не начнётся), чистим и перезагружаем фрейм:
+    // второй раз main уже ничего не поручит.
+    g.stop()
+    void wipeThenReload(g, job.part)
+    return
+  }
+  if (job.part) {
+    const part = job.part
+    try {
+      restoreLocalStorage(g.localStorage, part.ls)
+      // Запросы встают в очередь баз раньше любого open игры: она увидит восстановленное.
+      if (part.idb?.length) {
+        restoreIdb(g.indexedDB, part.idb).catch((err) => restoreFailed(err))
+      }
+    } catch (err) {
+      restoreFailed(err)
+    }
+  }
+  watchGameStorage(g)
+}
+
+function restoreFailed(err: unknown): void {
+  console.error("[freakClient] сохранение игры не подложилось", err)
+  ipcRenderer.send("fc:save:part", { restoreFailed: true })
+}
+
+async function wipeThenReload(g: any, part: SaveJob["part"]): Promise<void> {
+  try {
+    g.localStorage.clear()
+    const dbs: Array<{ name?: string }> = await g.indexedDB.databases()
+    await Promise.all(
+      dbs.map(
+        (d) =>
+          new Promise<void>((resolve) => {
+            if (!d.name) return resolve()
+            const r = g.indexedDB.deleteDatabase(d.name)
+            r.onsuccess = r.onerror = r.onblocked = () => resolve()
+          }),
+      ),
+    )
+    if (part) {
+      restoreLocalStorage(g.localStorage, part.ls)
+      if (part.idb?.length) await restoreIdb(g.indexedDB, part.idb)
+    }
+  } catch (err) {
+    console.error("[freakClient] очистка сохранения игры", err)
+  }
+  g.location.reload()
+}
+
+/**
+ * Снимок своего origin'а: по запросу main (раз в 60 с) и при выгрузке. localStorage
+ * читается всегда свежим, IndexedDB — после записей игры (ловим их в главном
+ * мире) с задержкой 0,5 с и при первом сборе. При выгрузке IndexedDB асинхронно не
+ * прочесть — уходит последняя прочитанная.
+ */
+function watchGameStorage(g: any): void {
+  /** undefined — не читали (main оставит прежнюю), null — не влезла в лимит. */
+  let idb: IdbDb[] | null | undefined
+  let dirty = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let reading: Promise<void> | null = null
+  let lastSent = ""
+
+  const readNow = (): Promise<void> =>
+    (reading ??= readIdb(g.indexedDB, MAX_SAVE_BYTES)
+      .then((r) => {
+        idb = r
+      })
+      .catch((err) => console.error("[freakClient] чтение IndexedDB игры", err))
+      .finally(() => {
+        reading = null
+      }))
+  /** Перечитать через IDB_REREAD_MS (или 4 прошлых чтения — большая база); записи во время чтения — ещё раз. */
+  let lastReadMs = 0
+  const changed = (): void => {
+    dirty = true
+    if (timer) return
+    timer = setTimeout(() => {
+      timer = null
+      dirty = false
+      const t0 = Date.now()
+      void readNow().then(() => {
+        lastReadMs = Date.now() - t0
+        if (dirty) changed()
+      })
+    }, Math.max(IDB_REREAD_MS, 4 * lastReadMs))
+  }
+  try {
+    contextBridge.executeInMainWorld({ func: installStorageWatch, args: [changed] })
+  } catch {
+    // без сторожа IndexedDB перечитывается только раз в 60 с
+    dirty = true
+  }
+  const partNow = () => {
+    const part: { ls: Record<string, string>; idb?: IdbDb[] | null } = { ls: readLocalStorage(g.localStorage) }
+    if (idb !== undefined) part.idb = idb
+    return part
+  }
+
+  ipcRenderer.on("fc:save:collect", async (_e, req: number) => {
+    if (dirty || idb === undefined || reading) {
+      dirty = false
+      if (timer) clearTimeout(timer)
+      timer = null
+      await readNow()
+    }
+    const part = partNow()
+    const s = JSON.stringify(part)
+    ipcRenderer.send("fc:save:part", { req, part: s === lastSent ? null : part })
+    lastSent = s
+  })
+  g.addEventListener("pagehide", () => {
+    ipcRenderer.send("fc:save:part", { final: true, part: partNow() })
+  })
+}
+
+/**
+ * Сторож записей IndexedDB в главном мире фрейма игры. Сериализуется
+ * executeInMainWorld: только свои имена. notify — функция preload (через мост).
+ */
+export function installStorageWatch(notify: () => void, g: any = globalThis): void {
+  const micro = g.queueMicrotask.bind(g)
+  let queued = false
+  const ping = (): void => {
+    if (queued) return
+    queued = true
+    micro(() => {
+      queued = false
+      try {
+        notify()
+      } catch {}
+    })
+  }
+  const wrap = (proto: any, names: string[]): void => {
+    for (const name of names) {
+      const desc = proto && Object.getOwnPropertyDescriptor(proto, name)
+      if (!desc || typeof desc.value !== "function") continue
+      const original = desc.value
+      Object.defineProperty(proto, name, {
+        ...desc,
+        value: function (this: unknown, ...args: unknown[]) {
+          ping()
+          return original.apply(this, args)
+        },
+      })
+    }
+  }
+  wrap(g.IDBObjectStore?.prototype, ["put", "add", "delete", "clear", "createIndex", "deleteIndex"])
+  wrap(g.IDBCursor?.prototype, ["update", "delete"])
+  wrap(g.IDBDatabase?.prototype, ["createObjectStore", "deleteObjectStore"])
+  wrap(g.IDBFactory?.prototype, ["deleteDatabase"])
+}
+
+export function readLocalStorage(ls: Storage): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (let i = 0; i < ls.length; i++) {
+    const k = ls.key(i)
+    if (k !== null) out[k] = ls.getItem(k) ?? ""
+  }
+  return out
+}
+
+/** Хранилище origin'а — ровно как в сохранении. */
+export function restoreLocalStorage(ls: Storage, entries: Record<string, string>): void {
+  ls.clear()
+  for (const [k, v] of Object.entries(entries)) ls.setItem(k, v)
+}
+
+/**
+ * Все базы origin'а: схема (хранилища, индексы) и записи. Больше budget байт
+ * JSON — null (не влезет в снимок, не тащим).
+ */
+export async function readIdb(idb: IDBFactory, budget: number): Promise<IdbDb[] | null> {
+  const out: IdbDb[] = []
+  let size = 0
+  for (const info of await idb.databases()) {
+    if (!info.name) continue
+    const name = info.name
+    const db = await new Promise<IDBDatabase | null>((resolve) => {
+      const r = idb.open(name)
+      // Базу удалили между databases() и open — не создаём пустую.
+      r.onupgradeneeded = () => r.transaction?.abort()
+      r.onsuccess = () => resolve(r.result)
+      r.onerror = () => resolve(null)
+    })
+    if (!db) continue
+    db.onversionchange = () => db.close()
+    try {
+      const names = Array.from(db.objectStoreNames)
+      const entry: IdbDb = { name, version: db.version, stores: [] }
+      if (names.length) {
+        const tx = db.transaction(names, "readonly")
+        const reads = names.map((n) => {
+          const os = tx.objectStore(n)
+          const kp = os.keyPath
+          return {
+            meta: {
+              name: n,
+              keyPath: Array.isArray(kp) ? [...kp] : (kp as string | null),
+              autoIncrement: os.autoIncrement,
+              indexes: Array.from(os.indexNames).map((ix) => {
+                const index = os.index(ix)
+                const ikp = index.keyPath
+                return { name: ix, keyPath: Array.isArray(ikp) ? [...ikp] : (ikp as string), unique: index.unique, multiEntry: index.multiEntry }
+              }),
+            },
+            keys: os.getAllKeys(),
+            values: os.getAll(),
+          }
+        })
+        await new Promise<void>((resolve, reject) => {
+          tx.oncomplete = () => resolve()
+          tx.onerror = tx.onabort = () => reject(tx.error)
+        })
+        for (const r of reads) {
+          const jobs: Promise<unknown>[] = []
+          const keys = r.keys.result as unknown[]
+          const values = r.values.result as unknown[]
+          const records = keys.map((k, i) => [encodeValue(k, jobs), encodeValue(values[i], jobs)] as [unknown, unknown])
+          await Promise.all(jobs)
+          size += JSON.stringify(records).length
+          if (size > budget) return null
+          entry.stores.push({ ...r.meta, records })
+        }
+      }
+      out.push(entry)
+    } finally {
+      db.close()
+    }
+  }
+  return out
+}
+
+/**
+ * Базы из сохранения: удалить и создать заново той же версии, записи — в
+ * транзакции обновления. Запросы уходят синхронно, до возврата: open игры к той
+ * же базе встанет в очередь после них и увидит восстановленное (если игра просит
+ * версию ниже сохранённой — получит VersionError, как и в браузере).
+ */
+export function restoreIdb(idb: IDBFactory, dbs: IdbDb[]): Promise<void> {
+  return Promise.all(
+    dbs.map(
+      (d) =>
+        new Promise<void>((resolve, reject) => {
+          idb.deleteDatabase(d.name)
+          const req = idb.open(d.name, Math.max(1, Math.floor(d.version) || 1))
+          req.onupgradeneeded = () => {
+            const db = req.result
+            try {
+              for (const s of d.stores) {
+                const os = db.createObjectStore(s.name, {
+                  keyPath: s.keyPath === null ? undefined : s.keyPath,
+                  autoIncrement: s.autoIncrement,
+                })
+                for (const ix of s.indexes) os.createIndex(ix.name, ix.keyPath, { unique: ix.unique, multiEntry: ix.multiEntry })
+                for (const [k, v] of s.records) {
+                  if (s.keyPath === null) os.put(decodeValue(v), decodeValue(k) as IDBValidKey)
+                  else os.put(decodeValue(v))
+                }
+              }
+            } catch (err) {
+              req.transaction?.abort()
+              reject(err)
+            }
+          }
+          req.onsuccess = () => {
+            req.result.close()
+            resolve()
+          }
+          req.onerror = () => reject(req.error)
+        }),
+    ),
+  ).then(() => undefined)
+}
+
+// Значения IndexedDB (structured clone) ↔ JSON. Обычный JSON — как есть; прочее —
+// объект с тегом $t: "u" undefined, "n" NaN/±Infinity/-0, "bi" BigInt, "d" Date,
+// "re" RegExp, "ab" ArrayBuffer, "ta" типизированный массив, "dv" DataView,
+// "blob" Blob/File, "map", "set", "err" Error, "o" объект со своим ключом $t.
+// Бинарное — base64.
+
+const TYPED_ARRAYS = [
+  "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+  "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
+]
+
+function toB64(bytes: Uint8Array): string {
+  let s = ""
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  return btoa(s)
+}
+
+function fromB64(b: string): Uint8Array<ArrayBuffer> {
+  const s = atob(b)
+  const out = new Uint8Array(s.length)
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i)
+  return out
+}
+
+/** Значение → JSON-совместимое. Blob читается асинхронно: его промис — в jobs. Цикл — исключение. */
+export function encodeValue(v: unknown, jobs: Promise<unknown>[] = [], seen = new Set<object>()): unknown {
+  switch (typeof v) {
+    case "string":
+    case "boolean":
+      return v
+    case "number":
+      return Number.isFinite(v) && !Object.is(v, -0) ? v : { $t: "n", v: Object.is(v, -0) ? "-0" : String(v) }
+    case "bigint":
+      return { $t: "bi", v: v.toString() }
+    case "undefined":
+      return { $t: "u" }
+    case "object":
+      break
+    default:
+      throw new TypeError("не клонируется: " + typeof v)
+  }
+  if (v === null) return null
+  const o = v as object
+  if (seen.has(o)) throw new TypeError("цикл в значении")
+  if (o instanceof ArrayBuffer) return { $t: "ab", b: toB64(new Uint8Array(o)) }
+  if (ArrayBuffer.isView(o)) {
+    const bytes = new Uint8Array(o.buffer, o.byteOffset, o.byteLength)
+    return o instanceof DataView ? { $t: "dv", b: toB64(bytes) } : { $t: "ta", c: o.constructor.name, b: toB64(bytes) }
+  }
+  if (o instanceof Date) {
+    const t = o.getTime()
+    return { $t: "d", v: Number.isNaN(t) ? "NaN" : t }
+  }
+  if (o instanceof RegExp) return { $t: "re", s: o.source, f: o.flags }
+  if (typeof Blob === "function" && o instanceof Blob) {
+    const out: Record<string, unknown> = { $t: "blob", type: o.type, b: "" }
+    if (typeof File === "function" && o instanceof File) {
+      out.name = o.name
+      out.lastModified = o.lastModified
+    }
+    jobs.push(
+      o.arrayBuffer().then((buf) => {
+        out.b = toB64(new Uint8Array(buf))
+      }),
+    )
+    return out
+  }
+  seen.add(o)
+  try {
+    if (Array.isArray(o)) return Array.from(o, (x) => encodeValue(x, jobs, seen))
+    if (o instanceof Map) return { $t: "map", v: [...o].map(([k, x]) => [encodeValue(k, jobs, seen), encodeValue(x, jobs, seen)]) }
+    if (o instanceof Set) return { $t: "set", v: [...o].map((x) => encodeValue(x, jobs, seen)) }
+    if (o instanceof Error) return { $t: "err", name: o.name, message: o.message }
+    const out: Record<string, unknown> = {}
+    for (const k of Object.keys(o)) out[k] = encodeValue((o as Record<string, unknown>)[k], jobs, seen)
+    return Object.prototype.hasOwnProperty.call(out, "$t") ? { $t: "o", v: out } : out
+  } finally {
+    seen.delete(o)
+  }
+}
+
+export function decodeValue(v: unknown): unknown {
+  if (v === null || typeof v !== "object") return v
+  if (Array.isArray(v)) return v.map(decodeValue)
+  const t = v as Record<string, any>
+  switch (t.$t) {
+    case "u":
+      return undefined
+    case "n":
+      return Number(t.v)
+    case "bi":
+      return BigInt(t.v)
+    case "d":
+      return new Date(t.v === "NaN" ? NaN : t.v)
+    case "re":
+      return new RegExp(t.s, t.f)
+    case "ab":
+      return fromB64(t.b).buffer
+    case "dv":
+      return new DataView(fromB64(t.b).buffer)
+    case "ta": {
+      const bytes = fromB64(t.b)
+      const C = TYPED_ARRAYS.includes(t.c) ? (globalThis as any)[t.c] : null
+      return typeof C === "function" ? new C(bytes.buffer, 0, bytes.byteLength / C.BYTES_PER_ELEMENT) : bytes
+    }
+    case "blob": {
+      const bytes = fromB64(t.b)
+      return typeof t.name === "string" && typeof File === "function"
+        ? new File([bytes], t.name, { type: t.type, lastModified: t.lastModified })
+        : new Blob([bytes], { type: t.type })
+    }
+    case "map":
+      return new Map(t.v.map(([k, x]: [unknown, unknown]) => [decodeValue(k), decodeValue(x)]))
+    case "set":
+      return new Set(t.v.map(decodeValue))
+    case "err": {
+      const e = new Error(t.message)
+      e.name = t.name
+      return e
+    }
+    case "o":
+      return decodeObject(t.v)
+  }
+  return decodeObject(t)
+}
+
+function decodeObject(o: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const k of Object.keys(o)) out[k] = decodeValue(o[k])
+  return out
+}
+
 if (typeof window !== "undefined") {
   if (window.top === window) exposeClient()
-  else setupGameFrame()
+  else {
+    // Сохранение — первым: хранилище должно быть на месте до кода игры.
+    setupGameSaveFrame()
+    setupGameFrame()
+  }
 }

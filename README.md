@@ -71,6 +71,12 @@ npm run dev                    # против http://localhost:4000/world
 
 Юнит-тесты чистой логики: `npm test`.
 
+Сохранения игр клуба без сайта и сети: `npm run build && node scripts/game-saves-check.mjs`
+(~1,5 мин; `--quick` — без ожидания сбора раз в 60 с) — «игра» во вложенном фрейме
+«Playgama» держит счётчик в `localStorage` и IndexedDB: снимок при выходе, `wipe`,
+подкладывание, смена поддомена сборки, сбор раз в 60 с, закрытие клиента посреди
+игры (журнал); печатает `ok`/`FAIL` по пунктам.
+
 Громкость игр клуба без сайта и сети: `npm run build && node scripts/game-volume-check.mjs` —
 локальная страница с вложенными фреймами «Playgama» (хосты подменены на
 127.0.0.1), звук `<audio>` и Web Audio, вызов `setGameVolume(0.2)`; печатает
@@ -143,14 +149,17 @@ Workflow создаёт **черновик** релиза с `.exe`, `.AppImage`
 | `src/main/discord.ts` | Rich Presence |
 | `src/main/diagnostics.ts` | метрики, GPU-info, дампы |
 | `src/main/visibility.ts` | свёрнуто ли окно (`onWindowVisibility`) |
-| `src/preload/preload.ts` | `window.freakClient`; во фреймах игр клуба — регулятор громкости |
+| `src/preload/preload.ts` | `window.freakClient`; во фреймах игр клуба — регулятор громкости, снимок и подкладывание сохранений |
 | `src/main/gameVolume.ts` | хосты игр клуба, проверка громкости |
+| `src/main/gameSaves.ts` | формат снимка сохранений, сопоставление частей с origin, лимит 5 МБ |
+| `src/main/gameSaveHost.ts` | какие фреймы — какая игра, сбор раз в 60 с и при выходе, журнал |
 | `src/settings/` | окно настроек клиента |
 
 Безопасность: `contextIsolation`, `sandbox`, `nodeIntegration: false`, без
 `<webview>`; preload исполняется и в подфреймах (`nodeIntegrationInSubFrames`,
 Node там нет), но `freakClient` отдаёт только главному фрейму, а во фреймах
-игр клуба лишь ставит регулятор громкости; главный фрейм ходит только по `freakrating.lol` (и поддоменам),
+игр клуба лишь ставит регулятор громкости и работает с хранилищем своего
+origin'а (сохранения; какую часть подложить, решает main по дереву фреймов); главный фрейм ходит только по `freakrating.lol` (и поддоменам),
 `freakland.egorrko.ru` и адресу из `--url`; Twitch — только внутри входа через
 `id.twitch.tv`; всё прочее открывается в системном браузере. IPC принимает
 вызовы только от окна мира на своём адресе и от окна настроек.
